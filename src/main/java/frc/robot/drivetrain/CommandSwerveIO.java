@@ -7,6 +7,7 @@ import edu.wpi.first.hal.FRCNetComm.tInstances;
 import edu.wpi.first.hal.FRCNetComm.tResourceType;
 import edu.wpi.first.hal.HAL;
 import edu.wpi.first.math.Matrix;
+import edu.wpi.first.math.VecBuilder;
 import edu.wpi.first.math.estimator.SwerveDrivePoseEstimator;
 import edu.wpi.first.math.geometry.Pose2d;
 import edu.wpi.first.math.geometry.Rotation2d;
@@ -63,21 +64,6 @@ public class CommandSwerveIO extends SubsystemBase {
     private static final double ROBOT_MOI = 6.088;
     private static final double WHEEL_COF = 1.02;
 
-    // private static final RobotConfig PP_CONFIG = new RobotConfig(
-    // ROBOT_MASS_KG,
-    // ROBOT_MOI,
-    // new ModuleConfig(
-    // TunerConstants.FrontLeft.WheelRadius,
-    // TunerConstants.kSpeedAt12Volts.in(MetersPerSecond),
-    // WHEEL_COF,
-    // DCMotor.getKrakenX60Foc(1).withReduction(
-    // TunerConstants.FrontLeft.DriveMotorGearRatio
-    // ),
-    // TunerConstants.FrontLeft.SlipCurrent,
-    // 1
-    // ),
-    // getModuleTranslations()
-    // );
     public static final Mode simMode = Mode.SIM;
     public static final Mode currentMode = RobotBase.isReal() ? Mode.REAL : simMode;
 
@@ -95,7 +81,7 @@ public class CommandSwerveIO extends SubsystemBase {
     public static final Lock odometryLock = new ReentrantLock();
     private final GyroIO gyroIO;
     private final GyroIOInputsAutoLogged gyroInputs = new GyroIOInputsAutoLogged();
-    private final Module[] modules = new Module[4]; // FL, FR, BL(Yaoi), BR
+    private final Module[] modules = new Module[4]; // FL, FR, BL, BR
     private final SysIdRoutine sysId;
     private SwerveDriveKinematics kinematics = new SwerveDriveKinematics(getModuleTranslations());
     private Rotation2d rawGyroRotation = Rotation2d.kZero;
@@ -133,28 +119,6 @@ public class CommandSwerveIO extends SubsystemBase {
         // Start odometry thread
         PhoenixOdometry.getInstance().start();
 
-        // // Configure AutoBuilder for PathPlanner
-        // AutoBuilder.configure(
-        // this::getPose,
-        // this::setPose,
-        // this::getChassisSpeeds,
-        // this::runVelocity,
-        // new PPHolonomicDriveController(
-        // new PIDConstants(5.0, 0.0, 0.0), new PIDConstants(5.0, 0.0, 0.0)),
-        // PP_CONFIG,
-        // () -> DriverStation.getAlliance().orElse(Alliance.Blue) == Alliance.Red,
-        // this);
-        // Pathfinding.setPathfinder(new LocalADStarAK());
-        // PathPlannerLogging.setLogActivePathCallback(
-        // (activePath) -> {
-        // Logger.recordOutput("Odometry/Trajectory", activePath.toArray(new
-        // Pose2d[0]));
-        // });
-        // PathPlannerLogging.setLogTargetPoseCallback(
-        // (targetPose) -> {
-        // Logger.recordOutput("Odometry/TrajectorySetpoint", targetPose);
-        // });
-        //
         // Configure SysId
         sysId =
                 new SysIdRoutine(
@@ -270,8 +234,7 @@ public class CommandSwerveIO extends SubsystemBase {
     }
 
     /**
-     * Stops the drive and turns the modules to an X arrangement to resist movement. The modules
-     * will return to their normal orientations the next time a nonzero velocity is requested.
+     * Stops the drive and turns the modules to an X arrangement to resist movement.
      */
     public void stopWithX() {
         Rotation2d[] headings = new Rotation2d[4];
@@ -330,7 +293,7 @@ public class CommandSwerveIO extends SubsystemBase {
         return values;
     }
 
-    /** Returns the average velocity of the modules in rotations/sec (Phoenix native units). */
+    /** Returns the average velocity of the modules in rotations/sec. */
     public double getFFCharacterizationVelocity() {
         double output = 0.0;
         for (int i = 0; i < 4; i++) {
@@ -353,6 +316,40 @@ public class CommandSwerveIO extends SubsystemBase {
     /** Resets the current odometry pose. */
     public void setPose(Pose2d pose) {
         poseEstimator.resetPosition(rawGyroRotation, getModulePositions(), pose);
+    }
+
+    /**
+     * Unpacks raw camera variables, updates trust parameters on the fly, 
+     * and streams directly into the internal pose estimator.
+     */
+    public void addVisionMeasurement(
+            Pose2d visionRobotPoseMeters, 
+            double timestampSeconds, 
+            double distanceMeters, 
+            double ambiguity, 
+            int numTargets) {
+        
+        double linearStdDev = 0.1;
+        double angularStdDev = Math.toRadians(5.0);
+
+        // Scale standard deviations quadratically based on distance
+        linearStdDev *= Math.pow(distanceMeters, 2);
+        angularStdDev *= Math.pow(distanceMeters, 2);
+
+        // If we only have 1 target and it has high ambiguity, reduce trust heavily
+        if (numTargets == 1 && ambiguity > 0.1) {
+            linearStdDev *= 2.0;
+            angularStdDev *= 2.0;
+        }
+
+        // If we have multiple targets, increase our trust (scale down error bounds)
+        if (numTargets > 1) {
+            linearStdDev *= 0.5;
+            angularStdDev *= 0.5;
+        }
+
+        Matrix<N3, N1> customStdDevs = VecBuilder.fill(linearStdDev, linearStdDev, angularStdDev);
+        this.addVisionMeasurement(visionRobotPoseMeters, timestampSeconds, customStdDevs);
     }
 
     /** Adds a new timestamped vision measurement. */

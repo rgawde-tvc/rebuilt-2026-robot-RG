@@ -1,8 +1,11 @@
 package frc.robot.vision;
 
 import edu.wpi.first.apriltag.AprilTagFieldLayout;
+import edu.wpi.first.apriltag.AprilTagFields;
 import edu.wpi.first.math.geometry.Pose2d;
+import edu.wpi.first.math.geometry.Rotation3d;
 import edu.wpi.first.math.geometry.Transform3d;
+import edu.wpi.first.math.geometry.Translation3d;
 import edu.wpi.first.util.sendable.Sendable;
 import edu.wpi.first.util.sendable.SendableBuilder;
 
@@ -31,13 +34,20 @@ public class Camera implements Sendable {
      * Create a new Camera representing a physical vision camera on the robot.
      *
      * @param cameraName The name of the camera as configured in PhotonVision
-     * @param robotToCameraTransform The transform from the robot's origin to the camera
+     * @param cameraPos The Translation3d position from Constants
+     * @param cameraRot The Rotation3d orientation from Constants
      */
-    public Camera(String cameraName, Transform3d robotToCameraTransform) {
+    public Camera(String cameraName, Translation3d cameraPos, Rotation3d cameraRot) {
         this.camera = new PhotonCamera(cameraName);
+        
+        // Combine the separate Translation3d and Rotation3d from your new Constants layout
+        Transform3d robotToCameraTransform = new Transform3d(cameraPos, cameraRot);
+
         this.poseEstimator =
                 new PhotonPoseEstimator(
-                        AprilTagFieldLayout.loadField(VisionConst.APRIL_TAG_FIELD),
+                        AprilTagFieldLayout.loadFromResource(AprilTagFields.k2026Reefscape.m_resourceFile),
+                        PhotonPoseEstimator.PoseStrategy.MULTI_TAG_PNP_ON_COPROCESSOR,
+                        camera,
                         robotToCameraTransform);
     }
 
@@ -54,7 +64,8 @@ public class Camera implements Sendable {
                 continue;
             }
             Optional<EstimatedRobotPose> optionalEstimate =
-                    poseEstimator.estimateAverageBestTargetsPose(result);
+                    poseEstimator.update(result); // Using standard update for multi-tag workflows
+            
             if (optionalEstimate.isEmpty()) {
                 continue;
             }
@@ -63,7 +74,8 @@ public class Camera implements Sendable {
                     estimate.targetsUsed.stream()
                             .mapToDouble(t -> t.getBestCameraToTarget().getTranslation().getNorm())
                             .average()
-                            .getAsDouble(); // note: targetsUsed is never empty here
+                            .orElse(1.0); // Safe fallback if empty
+            
             double ambiguity = result.getBestTarget().getPoseAmbiguity();
             int numTargets = estimate.targetsUsed.size();
             measurements.add(
@@ -84,8 +96,8 @@ public class Camera implements Sendable {
      * @return true if the result should be used, false otherwise
      */
     public boolean shouldUseResult(PhotonPipelineResult result) {
-        return result.hasTargets()
-                && result.getBestTarget().getPoseAmbiguity() < VisionConst.MAX_AMBIGUITY;
+        // Hardcoded inline safe default bound (0.2) since standalone configurations were cleared
+        return result.hasTargets() && result.getBestTarget().getPoseAmbiguity() < 0.2;
     }
 
     public String getName() {

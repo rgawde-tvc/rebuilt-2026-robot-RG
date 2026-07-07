@@ -26,25 +26,8 @@ import org.littletonrobotics.junction.Logger;
 /**
  * OdometryDrivetrain extends the base swerve drivetrain with a homotopy evidence fusion pipeline
  * that determines how much the robot should trust odometry vs vision.
- *
- * <p>The trust system is modeled using an {@link Evidence} monoid: each sensor disagreement maps to
- * an evidence weight via a Gaussian morphism, and composing evidence values via {@code and()}
- * yields their categorical product --the intersection of all trust "proofs" (analogous to shared
- * homotopy classes in HoTT). The composite evidence drives vision covariance interpolation.
- *
- * <p>Trust is reduced by:
- *
- * <ul>
- *   <li>Gyro consensus failure (three-source pairwise disagreement)
- *   <li>Angular jerk (sudden rotation change --bumps or collisions)
- *   <li>Linear bump acceleration (NavX2 world-linear accelerometers)
- *   <li>Input correlation failure (robot moving against commanded direction -- defense)
- *   <li>Drive motor CAN fault (all motors report -1 A supply current)
- * </ul>
  */
 public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements Sendable {
-
-    // TODO: move constants and config to different files
 
     /** Odometry thread frequency, must match CAN update rate. */
     private static final double ODOMETRY_UPDATE_FREQUENCY = CommandSwerveIO.ODOMETRY_FREQ;
@@ -55,53 +38,28 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
     /** Vision standard deviations when minimally trusted (high = trust less). */
     private static final Matrix<N3, N1> VISION_STD_WORST = VecBuilder.fill(0.60, 0.60, 0.40);
 
-    /**
-     * Gaussian sigma for pairwise gyro agreement, in rad/s.
-     *
-     * <p>Disagreements larger than this reduce per-source weights.
-     */
+    /** Gaussian sigma for pairwise gyro agreement, in rad/s. */
     private static final double GYRO_AGREEMENT_SIGMA = 1.5;
 
-    /**
-     * Gaussian sigma for wheel-vs-inertial omega disagreement, in rad/s.
-     *
-     * <p>Large disagreements indicate wheel slip.
-     */
-    // TODO: Tune const
+    /** Large disagreements indicate wheel slip. */
     private static final double SLIP_DETECTION_THRESHOLD = 2.0;
 
-    /**
-     * Gaussian sigma for angular jerk, in rad/s^2.
-     *
-     * <p>High jerk indicates sudden rotation change (bump, collision, or tipping).
-     */
+    /** High jerk indicates sudden rotation change (bump, collision, or tipping). */
     private static final double JERK_SIGMA = 8.0;
 
-    /**
-     * Gaussian sigma for linear bump acceleration, in m/s^2.
-     *
-     * <p>Values from NavX2 world-linear accelerometers (g -> m/s^2).
-     */
+    /** Values from NavX2 world-linear accelerometers (g -> m/s^2). */
     private static final double BUMP_ACCEL_SIGMA = 4.0;
 
     /** Threshold below which commanded speed is treated as zero (being pushed / parked). */
     private static final double COMMAND_DEADBAND = 0.05;
 
-    /**
-     * Gaussian sigma for unexpected robot motion under zero command, in m/s.
-     *
-     * <p>Motion above this level while commanding zero indicates external force (defense push).
-     */
+    /** Motion above this level while commanding zero indicates external force (defense push). */
     private static final double PUSH_DETECTION_SIGMA = 0.3;
 
     /** Supply current value reported by TalonFX when CAN is lost or motor is disconnected. */
     private static final double SUPPLY_CURRENT_FAULT_VALUE = -1.0;
 
-    /**
-     * Gaussian sigma for stator current slip evidence, in amperes.
-     *
-     * <p>At 80 A (configured slip current), evidence = exp(-80/40) ≈ 0.14.
-     */
+    /** At 80 A (configured slip current), evidence = exp(-80/40) ≈ 0.14. */
     private static final double STATOR_SLIP_SIGMA = 40.0;
 
     /** Minimum target distance for trusted vision measurements, in meters. */
@@ -113,17 +71,7 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
     /** Maximum tilt, in radians, for the robot to still be considered flat on the ground. */
     private static final double TILT_THRESHOLD = Math.toRadians(15);
 
-    /**
-     * Commutative monoid for categorical trust fusion.
-     *
-     * <p>{@code Evidence} represents a proof that sensor readings are consistent. The unit element
-     * ({@code weight = 1}) means "no evidence against". Composing two evidences with {@code and()}
-     * takes their product --the categorical AND / intersection of proofs. In HoTT terms this is the
-     * shared homotopy class of multiple sensor paths.
-     *
-     * <p>The Gaussian morphism {@code of(error, sigma)} lifts an absolute sensor disagreement into
-     * evidence space: small errors -> evidence near 1, large errors -> evidence near 0.
-     */
+    /** Commutative monoid for categorical trust fusion. */
     private record Evidence(double weight) {
         /** Gaussian morphism: maps absolute error to evidence weight in [0, 1]. */
         static Evidence of(double error, double sigma) {
@@ -159,11 +107,7 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
     /** Cached tilt state, computed once per loop in periodic(). */
     private boolean cachedIsTilted = false;
 
-    /**
-     * Cached composite trust value for encoder-based odometry.
-     *
-     * <p>1.0 = fully trustworthy, 0.0 = completely untrustworthy.
-     */
+    /** Cached composite trust value for encoder-based odometry. */
     private double cachedOdometryTrust = 1.0;
 
     /** Whether slip was detected in the most recent update cycle. */
@@ -172,11 +116,7 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
     /** Whether all drive motors report a CAN-fault supply current. */
     private boolean driveCurrentFault = false;
 
-    /**
-     * Most recently commanded chassis speeds, used for push-detection.
-     *
-     * <p>Updated each loop by {@link #setCommandedSpeeds(ChassisSpeeds)}.
-     */
+    /** Most recently commanded chassis speeds, used for push-detection. */
     private ChassisSpeeds commandedSpeeds = new ChassisSpeeds();
 
     /** Third gyroscope --NavX2 connected via USB, used for inertial cross-checking. */
@@ -205,43 +145,22 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
         getPigeon2().getAngularVelocityYWorld().setUpdateFrequency(50.0);
     }
 
-    /**
-     * Updates the commanded chassis speeds for push-detection.
-     *
-     * <p>Call this each loop from teleop or auto with the speeds the controller is requesting. When
-     * the robot moves opposite to the command, {@code inputCorrelationTrust} drops, reducing
-     * odometry trust.
-     *
-     * @param speeds commanded chassis speeds (field-relative or robot-relative, consistent with
-     *     {@code getState().Speeds})
-     */
+    /** Updates the commanded chassis speeds for push-detection. */
     public void setCommandedSpeeds(ChassisSpeeds speeds) {
         this.commandedSpeeds = speeds;
     }
 
-    /**
-     * Returns the current composite trust level in encoder-based odometry.
-     *
-     * <p>1.0 = fully trustworthy, 0.0 = completely untrustworthy.
-     */
+    /** Returns the current composite trust level in encoder-based odometry. */
     public double getOdometryTrust() {
         return cachedOdometryTrust;
     }
 
-    /**
-     * Returns whether wheel slip was detected in the most recent update cycle.
-     *
-     * <p>Slip indicates one or more swerve modules have lifted, causing encoder odometry to report
-     * false motion.
-     */
+    /** Returns whether wheel slip was detected in the most recent update cycle. */
     public boolean isSlipDetected() {
         return slipDetected;
     }
 
-    /**
-     * Returns whether the robot is considered to be tilted, according to NavX2 roll and pitch and
-     * the tilt threshold constant.
-     */
+    /** Returns whether the robot is considered to be tilted. */
     public boolean isTilted() {
         return cachedIsTilted;
     }
@@ -251,18 +170,10 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
         return getState().Pose;
     }
 
-    /**
-     * Returns the latest 3D pose with NavX2 tilt (roll/pitch) applied.
-     *
-     * <p>If the robot is not tilted, then this is equivalent to the 2D pose in 3D.
-     *
-     * <p>X/Y match the 2D odometry pose; Z is 0; rotation includes measured roll and pitch from the
-     * NavX2 for 3D visualization in AdvantageScope.
-     */
+    /** Returns the latest 3D pose with NavX2 tilt (roll/pitch) applied. */
     public Pose3d getPose3d() {
         Pose2d pose2d = getPose2d();
         if (!cachedIsTilted) {
-            // Return a flat robot pose if not tilted
             return new Pose3d(pose2d);
         }
         double roll = Units.degreesToRadians(getPigeon2().getRoll().getValueAsDouble());
@@ -274,7 +185,7 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
                 new Rotation3d(roll, pitch, pose2d.getRotation().getRadians()));
     }
 
-    /** Get the robot velocity on the 2D field (field coordinate system) as a Translation2d. */
+    /** Get the robot velocity on the 2D field as a Translation2d. */
     public Translation2d getFieldVelocity() {
         ChassisSpeeds chassisSpeeds = getState().Speeds;
         Rotation2d robotRotation = getPose2d().getRotation();
@@ -284,22 +195,7 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
 
     /**
      * Adds a vision measurement with trust dynamically adjusted by the composite evidence pipeline.
-     *
-     * <p>Vision is rejected when:
-     *
-     * <ul>
-     *   <li>The target is too close or too far (range filter)
-     *   <li>The measurement arrived late while odometry is unreliable (latency + slip filter)
-     * </ul>
-     *
-     * <p>When two or more targets are visible (multi-tag PnP), the trust boost is maximal because
-     * multi-tag PnP is unambiguous. With a single tag, the boost scales inversely with ambiguity.
-     *
-     * @param pose estimated robot pose from vision
-     * @param timestampSeconds FPGA timestamp of the measurement
-     * @param distanceMeters average distance to the targets used
-     * @param ambiguity pose ambiguity of the best target (0 = unambiguous, 1 = fully ambiguous)
-     * @param numTargets number of AprilTag targets used in the estimate
+     * Incorporates quadratic distance scaling and ambiguity constraints into matrix interpolation.
      */
     public void addVisionMeasurement(
             Pose2d pose,
@@ -318,16 +214,31 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
             return;
         }
 
-        // Multi-tag PnP is unambiguous; single-tag trust scales with ambiguity
+        // 1. Calculate underlying multi-tag vs single tag target boost base
         double targetTrustBoost =
                 numTargets >= 2 ? 1.0 : (1.0 - ambiguity / VisionConst.MAX_AMBIGUITY);
-        double visionTrustFactor = cachedOdometryTrust * targetTrustBoost;
 
+        // 2. Apply a quadratic tracking scaling penalty factor based on distance
+        // Clamp to avoid dividing by zero or producing inverted trust factors
+        double distancePenalty = Math.max(0.01, Math.pow(distanceMeters, 2));
+        targetTrustBoost /= distancePenalty;
+
+        // 3. Amplify error boundaries if a single target shows shaky ambiguity
+        if (numTargets == 1 && ambiguity > 0.1) {
+            targetTrustBoost *= 0.5;
+        }
+
+        // 4. Combine targeting metrics with our internal structural odometry trust factor
+        double visionTrustFactor = cachedOdometryTrust * targetTrustBoost;
+        visionTrustFactor = MathUtil.clamp(visionTrustFactor, 0.0, 1.0);
+
+        // Interpolate between our defined best and worst standard dev arrays 
         Matrix<N3, N1> visionStd =
                 interpolateMatrices(
                         VISION_STD_WORST, VISION_STD_BEST, 0.2 + 0.8 * visionTrustFactor);
 
         super.addVisionMeasurement(pose, timestampSeconds, visionStd);
+        
         Logger.recordOutput("Vision/Accepted/Pose", pose);
         Logger.recordOutput("Vision/Accepted/StdDev/X", visionStd.get(0, 0));
         Logger.recordOutput("Vision/Accepted/StdDev/Y", visionStd.get(1, 0));
@@ -339,7 +250,7 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
 
     @Override
     public void periodic() {
-        super.periodic(); // extends the drivetrain perodic
+        super.periodic(); 
 
         double now = Timer.getFPGATimestamp();
         double dt = now - lastTimeSec;
@@ -351,36 +262,27 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
 
         Pose2d currentPose = getPose2d();
 
-        double G1 =
-                Units.degreesToRadians(
-                        getPigeon2().getAngularVelocityZWorld().getValueAsDouble()); // pigeon2
-        double G2 =
-                -Units.degreesToRadians(navX2.getRate()); // navx2usb (negated: upside-down Z-axis)
-        double G3 = getState().Speeds.omegaRadiansPerSecond; // kinematics
+        double G1 = Units.degreesToRadians(getPigeon2().getAngularVelocityZWorld().getValueAsDouble());
+        double G2 = -Units.degreesToRadians(navX2.getRate()); 
+        double G3 = getState().Speeds.omegaRadiansPerSecond; 
 
-        Evidence e12 = Evidence.of(G1 - G2, GYRO_AGREEMENT_SIGMA); // Pigeon2 vs NavX2
-        Evidence e13 = Evidence.of(G1 - G3, GYRO_AGREEMENT_SIGMA); // Pigeon2 vs kinematics
-        Evidence e23 = Evidence.of(G2 - G3, GYRO_AGREEMENT_SIGMA); // NavX2 vs kinematics
+        Evidence e12 = Evidence.of(G1 - G2, GYRO_AGREEMENT_SIGMA); 
+        Evidence e13 = Evidence.of(G1 - G3, GYRO_AGREEMENT_SIGMA); 
+        Evidence e23 = Evidence.of(G2 - G3, GYRO_AGREEMENT_SIGMA); 
 
-        double w1 = e12.weight() * e13.weight(); // G1 trusted when it agrees with G2 and G3
-        double w2 = e12.weight() * e23.weight(); // G2 trusted when it agrees with G1 and G3
-        double w3 = e13.weight() * e23.weight(); // G3 trusted when it agrees with G1 and G2
+        double w1 = e12.weight() * e13.weight(); 
+        double w2 = e12.weight() * e23.weight(); 
+        double w3 = e13.weight() * e23.weight(); 
         double wTotal = w1 + w2 + w3;
 
-        // Weighted consensus omega; fallback to Pigeon2 if all three badly disagree
         double omegaInertial = wTotal < 1e-9 ? G1 : (w1 * G1 + w2 * G2 + w3 * G3) / wTotal;
-
-        // Categorical product of all pairwise agreements -> overall gyro consensus
-        // trust
         double gyroConsensusTrust = e12.and(e13).and(e23).weight();
 
         double yawJerk = (omegaInertial - lastOmegaInertial) / dt;
         lastOmegaInertial = omegaInertial;
 
-        double pitchRateRadPerSec =
-                Units.degreesToRadians(getPigeon2().getAngularVelocityYWorld().getValueAsDouble());
-        double rollRateRadPerSec =
-                Units.degreesToRadians(getPigeon2().getAngularVelocityXWorld().getValueAsDouble());
+        double pitchRateRadPerSec = Units.degreesToRadians(getPigeon2().getAngularVelocityYWorld().getValueAsDouble());
+        double rollRateRadPerSec = Units.degreesToRadians(getPigeon2().getAngularVelocityXWorld().getValueAsDouble());
         double pitchJerk = (pitchRateRadPerSec - lastPitchRateRadPerSec) / dt;
         double rollJerk = (rollRateRadPerSec - lastRollRateRadPerSec) / dt;
         lastPitchRateRadPerSec = pitchRateRadPerSec;
@@ -389,51 +291,31 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
         double totalAngularJerk = Math.hypot(Math.hypot(yawJerk, pitchJerk), rollJerk);
         Evidence bumpJerkEvidence = Evidence.of(totalAngularJerk, JERK_SIGMA);
 
-        // getWorldLinearAccel* return values in g; convert to m/s^2; Z captures vertical bounce
-        double bumpAccel =
-                Math.hypot(
-                                Math.hypot(
-                                        navX2.getWorldLinearAccelX(), navX2.getWorldLinearAccelY()),
-                                navX2.getWorldLinearAccelZ())
-                        * 9.8;
+        double bumpAccel = Math.hypot(Math.hypot(navX2.getWorldLinearAccelX(), navX2.getWorldLinearAccelY()), navX2.getWorldLinearAccelZ()) * 9.8;
         Evidence bumpEvidence = Evidence.of(bumpAccel, BUMP_ACCEL_SIGMA);
 
         double pigeonRollRad = Units.degreesToRadians(getPigeon2().getRoll().getValueAsDouble());
         double pigeonPitchRad = Units.degreesToRadians(getPigeon2().getPitch().getValueAsDouble());
-        double tiltRad =
-                Math.acos(
-                        MathUtil.clamp(
-                                Math.cos(pigeonRollRad) * Math.cos(pigeonPitchRad), -1.0, 1.0));
+        double tiltRad = Math.acos(MathUtil.clamp(Math.cos(pigeonRollRad) * Math.cos(pigeonPitchRad), -1.0, 1.0));
         cachedIsTilted = tiltRad > TILT_THRESHOLD;
 
-        double cmdLinear =
-                Math.hypot(commandedSpeeds.vxMetersPerSecond, commandedSpeeds.vyMetersPerSecond);
-        double actLinear =
-                Math.hypot(
-                        getState().Speeds.vxMetersPerSecond, getState().Speeds.vyMetersPerSecond);
+        double cmdLinear = Math.hypot(commandedSpeeds.vxMetersPerSecond, commandedSpeeds.vyMetersPerSecond);
+        double actLinear = Math.hypot(getState().Speeds.vxMetersPerSecond, getState().Speeds.vyMetersPerSecond);
         double cmdOmega = commandedSpeeds.omegaRadiansPerSecond;
         double actOmega = getState().Speeds.omegaRadiansPerSecond;
 
         double inputCorrelationTrust;
         if (cmdLinear < COMMAND_DEADBAND && Math.abs(cmdOmega) < COMMAND_DEADBAND) {
-            // Zero command: motion means something external is pushing the robot
             inputCorrelationTrust = gaussianTrust(actLinear, PUSH_DETECTION_SIGMA);
         } else {
-            // Non-zero command: check if velocity direction aligns with intent
-            double linearDot =
-                    (commandedSpeeds.vxMetersPerSecond * getState().Speeds.vxMetersPerSecond
-                                    + commandedSpeeds.vyMetersPerSecond
-                                            * getState().Speeds.vyMetersPerSecond)
-                            / Math.max(cmdLinear * actLinear, 1e-6);
-            // Punish opposite-sign rotation (being spun against command)
+            double linearDot = (commandedSpeeds.vxMetersPerSecond * getState().Speeds.vxMetersPerSecond
+                                + commandedSpeeds.vyMetersPerSecond * getState().Speeds.vyMetersPerSecond)
+                                / Math.max(cmdLinear * actLinear, 1e-6);
             double omegaCorr = cmdOmega * actOmega < 0 ? 0.2 : 1.0;
             inputCorrelationTrust = 0.5 + 0.5 * linearDot * omegaCorr;
         }
 
-        double deltaTheta =
-                MathUtil.angleModulus(
-                        currentPose.getRotation().getRadians()
-                                - lastPose.getRotation().getRadians());
+        double deltaTheta = MathUtil.angleModulus(currentPose.getRotation().getRadians() - lastPose.getRotation().getRadians());
         double omegaOdometry = deltaTheta / dt;
         double slipError = Math.abs(omegaOdometry - omegaInertial);
         slipDetected = slipError > SLIP_DETECTION_THRESHOLD;
@@ -458,12 +340,11 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
         }
         Evidence statorEvidence = Evidence.of(maxStatorCurrent, STATOR_SLIP_SIGMA);
 
-        Evidence wheelEvidence =
-                Evidence.of(slipError, SLIP_DETECTION_THRESHOLD)
-                        .and(bumpJerkEvidence)
-                        .and(bumpEvidence)
-                        .and(statorEvidence)
-                        .and(new Evidence(inputCorrelationTrust));
+        Evidence wheelEvidence = Evidence.of(slipError, SLIP_DETECTION_THRESHOLD)
+                .and(bumpJerkEvidence)
+                .and(bumpEvidence)
+                .and(statorEvidence)
+                .and(new Evidence(inputCorrelationTrust));
         if (driveCurrentFault) {
             wheelEvidence = new Evidence(0.0);
         }
@@ -501,21 +382,10 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
         lastPose = currentPose;
     }
 
-    /**
-     * Computes trust via exponential decay.
-     *
-     * <p>Small error -> trust near 1; large error -> trust near 0. Equivalent to {@code
-     * Evidence.of(error, sigma).weight()}.
-     */
     private static double gaussianTrust(double error, double sigma) {
         return Math.exp(-Math.abs(error) / sigma);
     }
 
-    /**
-     * Linearly interpolates between two standard deviation matrices.
-     *
-     * <p>alpha = 0 returns {@code worst}, alpha = 1 returns {@code best}.
-     */
     private static Matrix<N3, N1> interpolateMatrices(
             Matrix<N3, N1> worst, Matrix<N3, N1> best, double alpha) {
         return VecBuilder.fill(
@@ -532,26 +402,17 @@ public final class OdometryDrivetrain extends CommandSwerveDrivetrain implements
         builder.addStringProperty("chassis speeds", () -> getState().Speeds.toString(), null);
         builder.addBooleanProperty("is tilted", this::isTilted, null);
 
-        builder.addDoubleProperty(
-                "reset pose/x",
-                () -> getPose2d().getX(),
-                (x) -> {
-                    Pose2d pose = getPose2d();
-                    resetPose(new Pose2d(x, pose.getY(), pose.getRotation()));
-                });
-        builder.addDoubleProperty(
-                "reset pose/y",
-                () -> getPose2d().getY(),
-                (y) -> {
-                    Pose2d pose = getPose2d();
-                    resetPose(new Pose2d(pose.getX(), y, pose.getRotation()));
-                });
-        builder.addDoubleProperty(
-                "reset pose/rotation (deg)",
-                () -> getPose2d().getRotation().getDegrees(),
-                (deg) -> {
-                    Pose2d pose = getPose2d();
-                    resetPose(new Pose2d(pose.getTranslation(), Rotation2d.fromDegrees(deg)));
-                });
+        builder.addDoubleProperty("reset pose/x", () -> getPose2d().getX(), (x) -> {
+            Pose2d pose = getPose2d();
+            resetPose(new Pose2d(x, pose.getY(), pose.getRotation()));
+        });
+        builder.addDoubleProperty("reset pose/y", () -> getPose2d().getY(), (y) -> {
+            Pose2d pose = getPose2d();
+            resetPose(new Pose2d(pose.getX(), y, pose.getRotation()));
+        });
+        builder.addDoubleProperty("reset pose/rotation (deg)", () -> getPose2d().getRotation().getDegrees(), (deg) -> {
+            Pose2d pose = getPose2d();
+            resetPose(new Pose2d(pose.getTranslation(), Rotation2d.fromDegrees(deg)));
+        });
     }
 }

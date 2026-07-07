@@ -15,6 +15,7 @@ import com.pathplanner.lib.config.RobotConfig;
 import com.pathplanner.lib.controllers.PPHolonomicDriveController;
 
 import edu.wpi.first.math.Matrix;
+import edu.wpi.first.math.VecBuilder;
 import edu.wpi.first.math.controller.PIDController;
 import edu.wpi.first.math.geometry.Pose2d;
 import edu.wpi.first.math.geometry.Rotation2d;
@@ -167,7 +168,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
      *
      * @param drivetrainConstants Drivetrain-wide constants for the swerve drive
      * @param odometryUpdateFrequency The frequency to run the odometry loop. If unspecified or set
-     *     to 0 Hz, this is 250 Hz on CAN FD, and 100 Hz on CAN 2.0.
+     * to 0 Hz, this is 250 Hz on CAN FD, and 100 Hz on CAN 2.0.
      * @param modules Constants for each specific module
      */
     public CommandSwerveDrivetrain(
@@ -189,11 +190,11 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
      *
      * @param drivetrainConstants Drivetrain-wide constants for the swerve drive
      * @param odometryUpdateFrequency The frequency to run the odometry loop. If unspecified or set
-     *     to 0 Hz, this is 250 Hz on CAN FD, and 100 Hz on CAN 2.0.
+     * to 0 Hz, this is 250 Hz on CAN FD, and 100 Hz on CAN 2.0.
      * @param odometryStandardDeviation The standard deviation for odometry calculation in the
-     *     transpose of [x, y, theta], with units in meters and radians
+     * transpose of [x, y, theta], with units in meters and radians
      * @param visionStandardDeviation The standard deviation for vision calculation in the transpose
-     *     of [x, y, theta], with units in meters and radians
+     * of [x, y, theta], with units in meters and radians
      * @param modules Constants for each specific module
      */
     public CommandSwerveDrivetrain(
@@ -236,9 +237,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
                             new PIDConstants(10, 0, 0)),
                     config,
                     () -> {
-                        // Boolean supplier that controls when the path will be mirrored for the
-                        // red
-                        // alliance
+                        // Boolean supplier that controls when the path will be mirrored for the red alliance
                         // This will flip the path being followed to the red side of the field.
                         // THE ORIGIN WILL REMAIN ON THE BLUE SIDE
 
@@ -367,6 +366,46 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
     }
 
     /**
+     * Overload for unpacking raw camera parameters, computing dynamic standard deviations based 
+     * on distance, target count, and ambiguity, and adding it to the drivetrain pose estimator.
+     *
+     * @param visionRobotPoseMeters The pose of the robot as measured by the vision camera.
+     * @param timestampSeconds The timestamp of the vision measurement in seconds.
+     * @param distanceMeters Calculated linear translation length to target tag.
+     * @param ambiguity Tracking precision rating of the chosen target tag.
+     * @param numTargets Quantitative presence of tags within the frame frame context.
+     */
+    public void addVisionMeasurement(
+            Pose2d visionRobotPoseMeters, 
+            double timestampSeconds, 
+            double distanceMeters, 
+            double ambiguity, 
+            int numTargets) {
+        
+        double linearStdDev = 0.1;
+        double angularStdDev = Math.toRadians(5.0);
+
+        // Scale standard deviations quadratically based on distance
+        linearStdDev *= Math.pow(distanceMeters, 2);
+        angularStdDev *= Math.pow(distanceMeters, 2);
+
+        // If we only have 1 target and it has high ambiguity, reduce trust heavily
+        if (numTargets == 1 && ambiguity > 0.1) {
+            linearStdDev *= 2.0;
+            angularStdDev *= 2.0;
+        }
+
+        // If we have multiple targets, increase our trust (scale down error bounds)
+        if (numTargets > 1) {
+            linearStdDev *= 0.5;
+            angularStdDev *= 0.5;
+        }
+
+        Matrix<N3, N1> customStdDevs = VecBuilder.fill(linearStdDev, linearStdDev, angularStdDev);
+        this.addVisionMeasurement(visionRobotPoseMeters, timestampSeconds, customStdDevs);
+    }
+
+    /**
      * Adds a vision measurement to the Kalman Filter. This will correct the odometry pose estimate
      * while still accounting for measurement noise.
      *
@@ -390,7 +429,7 @@ public class CommandSwerveDrivetrain extends TunerSwerveDrivetrain implements Su
      * @param visionRobotPoseMeters The pose of the robot as measured by the vision camera.
      * @param timestampSeconds The timestamp of the vision measurement in seconds.
      * @param visionMeasurementStdDevs Standard deviations of the vision pose measurement in the
-     *     transpose of [x, y, theta], with units in meters and radians.
+     * transpose of [x, y, theta], with units in meters and radians.
      */
     @Override
     public void addVisionMeasurement(
